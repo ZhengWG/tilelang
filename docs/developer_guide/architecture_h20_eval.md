@@ -632,14 +632,25 @@ Use `examples/deepseek_mla/benchmark_mla.py` and
 Baselines: FlashMLA (`flash_mla`), FlashInfer MLA, Triton MLA
 (`benchmark_mla.py` already wires several).
 
-#### 3D. FP8 GEMM and Hopper dequant
+#### 3D. SGLang hot-path (must-run if the goal is serving)
+
+`python benchmark/h20/run_h20_eval.py sglang` times in-repo TileLang kernels
+against the libraries SGLang dispatches on H20: FA3 (`sgl_kernel.flash_attn`),
+paged FlashMLA / FlashInfer MLA (`page_size=64`), and DeepGEMM blockwise FP8
+(plus flashinfer swapAB when M < 32). Shapes are Llama-3.1 / Qwen / DeepSeek-V3
+serving sizes, including the published H20 `1×4096×1024` FP8 decode point.
+
+This is not an sglang server and does not cover paged FA3, CUDA graphs, MoE,
+GDN, or DSA. See [h20_operator_comparison.md](h20_operator_comparison.md) §1.1.
+
+#### 3E. FP8 GEMM and Hopper dequant
 
 - `benchmark/matmul_fp8/benchmark_matmul.py` vs `torch._scaled_mm` / DeepGEMM
 - `examples/dequantize_gemm/example_dequant_gemm_fp4_hopper.py`
 - `examples/dequantize_gemm/example_dequant_gemm_bf16_mxfp4_hopper.py`
 - `examples/deepseek_deepgemm/example_deepgemm_fp8_2xAcc.py`
 
-#### 3E. Optional / secondary
+#### 3F. Optional / secondary
 
 Sparse 2:4 GEMM, NSA, DSA/HISA, convolution, Mamba2
 (`benchmark/mamba2/`). Run after 3A–3D; do not block the first report.
@@ -720,7 +731,7 @@ itself should be).
 | Cadence | What | Time (order of) |
 | ------- | ---- | --------------- |
 | Smoke (every commit on H20 CI, if any) | `probe` + `correctness --suite hopper` + `gemm --preset smoke` + `attention --preset smoke` | minutes |
-| Nightly | smoke + examples suite + gemm/attention full + MLA decode table | tens of minutes |
+| Nightly | smoke + examples suite + gemm/attention full + `sglang --preset full` | tens of minutes |
 | Weekly | autotune GEMM/FA + NCU on regressions + dequant/FP8 + Phase 5 | hours |
 
 ### 8.10 Pass / fail gates
@@ -734,7 +745,11 @@ A run is **green** when:
 4. TileLang FA prefill ≥ **80%** of the best available of {FA3, FA2, cuDNN}.
 5. TileLang MLA decode ≥ **85%** of FlashMLA when FlashMLA is installed;
    otherwise beat FlashInfer / Triton and record the gap.
-6. No correctness regression vs the previous nightly JSON.
+6. `sglang` suite: FA3 prefill ≥ **80%** of sgl-kernel varlen; paged MLA ≥
+   **85%** of FlashMLA/FlashInfer; FP8 prefill ≥ **85%** of DeepGEMM. Decode
+   FP8 `1×4096×1024` is recorded against the public 1.42× TileLang-vs-DeepGEMM
+   figure (this repo pads M to 64; SGLang's wrapper has swapAB).
+7. No correctness regression vs the previous nightly JSON.
 
 These percentages are **starting gates** for H20, not H100 slogans. Adjust
 after the first measured cuBLAS peak is known. If measured peak is far above
@@ -754,6 +769,9 @@ python benchmark/h20/run_h20_eval.py correctness --suite examples --out results/
 python benchmark/h20/run_h20_eval.py gemm --preset full --out results/h20
 python benchmark/h20/run_h20_eval.py attention --preset full --out results/h20
 
+# 2b. SGLang hot-path (FA3 / FlashMLA / FlashInfer / DeepGEMM)
+python benchmark/h20/run_h20_eval.py sglang --preset full --out results/h20
+
 # 3. one-shot
 python benchmark/h20/run_h20_eval.py all --out results/h20
 ```
@@ -765,6 +783,8 @@ results/h20/probe.json
 results/h20/correctness_hopper.json
 results/h20/gemm.json
 results/h20/attention.json
+results/h20/sglang_hotpath.json
+results/h20/sglang_backends.json
 results/h20/report.md
 ```
 

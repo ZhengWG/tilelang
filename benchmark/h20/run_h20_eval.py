@@ -488,6 +488,28 @@ def _fmt(value) -> str:
     return "—" if value is None else str(value)
 
 
+def cmd_sglang(args: argparse.Namespace) -> int:
+    """TileLang vs the libraries SGLang actually dispatches on H20."""
+    torch = _try_import_torch()
+    from sglang_hotpath import run_sglang_hotpath
+
+    out = _ensure_out(args.out)
+    ops = tuple(args.ops.split(",")) if getattr(args, "ops", None) else (
+        "fa3-prefill",
+        "fa3-decode",
+        "mla",
+        "fp8",
+    )
+    payload = run_sglang_hotpath(torch, preset=args.preset, out=out, ops=ops)
+    _append_report(
+        out,
+        "# SGLang hot-path (FA3 / FlashMLA / FlashInfer / DeepGEMM)\n",
+        payload.get("results", []),
+        keys=("op", "tag", "shape", "tilelang_ms", "vs_fa3", "vs_flash_mla", "vs_deepgemm"),
+    )
+    return 1 if payload.get("errors") else 0
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     """Run the operator-vs-SOTA comparison suite and write a single report."""
     out = _ensure_out(args.out)
@@ -496,7 +518,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "Ratio columns are `baseline_ms / tilelang_ms` (>1 means TileLang is faster).\n\n"
     )
     rc = 0
-    for fn in (cmd_probe, cmd_gemm, cmd_attention, cmd_mla):
+    steps = [cmd_probe, cmd_gemm, cmd_attention, cmd_mla]
+    if not getattr(args, "no_sglang", False):
+        steps.append(cmd_sglang)
+    for fn in steps:
         try:
             step_rc = fn(args)
         except Exception as exc:  # noqa: BLE001
@@ -513,7 +538,10 @@ def cmd_all(args: argparse.Namespace) -> int:
     (out / "report.md").write_text("# H20 / Hopper TileLang Evaluation\n\n")
     args.suite = "hopper"
     rc = 0
-    for fn in (cmd_probe, cmd_correctness, cmd_gemm, cmd_attention, cmd_mla):
+    steps = [cmd_probe, cmd_correctness, cmd_gemm, cmd_attention, cmd_mla]
+    if not getattr(args, "no_sglang", False):
+        steps.append(cmd_sglang)
+    for fn in steps:
         try:
             step_rc = fn(args)
         except Exception as exc:  # noqa: BLE001
@@ -532,6 +560,10 @@ def _write_comparison_summary(out: Path) -> None:
         ("gemm.json", ("tag", "shape", "tilelang_tflops", "cublas_tflops", "triton_tflops", "vs_cublas", "vs_triton")),
         ("attention.json", ("tag", "shape", "tilelang_tflops", "sdpa_tflops", "flash_attn_tflops", "vs_sdpa", "vs_flash_attn")),
         ("mla.json", ("tag", "shape", "tilelang_tflops", "torch_ref_tflops", "vs_torch_ref")),
+        (
+            "sglang_hotpath.json",
+            ("op", "tag", "shape", "tilelang_ms", "vs_fa3", "vs_flash_mla", "vs_flashinfer", "vs_deepgemm"),
+        ),
     ):
         path = out / name
         if not path.exists():
@@ -543,11 +575,12 @@ def _write_comparison_summary(out: Path) -> None:
     lines = [
         "# Summary",
         "",
-        "This report is **not** an SGLang serving-stack match. Default SGLang CUDA",
-        "attention is FlashAttention-3 / FlashMLA / FlashInfer (paged KV); default",
-        "FP8 GEMM is DeepGEMM. The tables below compare dense GEMM vs cuBLAS/Triton",
-        "and compact-KV attention vs SDPA / optional `flash_attn`. See",
-        "`docs/developer_guide/h20_operator_comparison.md` section 1.1.",
+        "Two suites live in this report:",
+        "",
+        "- `gemm.json` / `attention.json` / `mla.json` — research kernels vs cuBLAS / Triton / SDPA.",
+        "- `sglang_hotpath.json` — TileLang vs the libraries SGLang dispatches on H20",
+        "  (FA3, FlashMLA, FlashInfer MLA, DeepGEMM). See",
+        "  `docs/developer_guide/h20_operator_comparison.md` section 1.1.",
         "",
     ]
     for name, keys, rows in tables:
@@ -585,12 +618,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_mla.add_argument("--preset", choices=sorted(MLA_PRESETS), default="smoke")
     p_mla.set_defaults(func=cmd_mla)
 
-    p_cmp = sub.add_parser("compare", parents=[common], help="GEMM + Attention + MLA SOTA comparison")
+    p_sgl = sub.add_parser(
+        "sglang",
+        parents=[common],
+        help="TileLang vs SGLang H20 hot-path (FA3, FlashMLA, FlashInfer, DeepGEMM)",
+    )
+    p_sgl.add_argument("--preset", choices=("smoke", "full"), default="smoke")
+    p_sgl.add_argument(
+        "--ops",
+        default="fa3-prefill,fa3-decode,mla,fp8",
+        help="Comma-separated: fa3-prefill,fa3-decode,mla,fp8",
+    )
+    p_sgl.set_defaults(func=cmd_sglang)
+
+    p_cmp = sub.add_parser("compare", parents=[common], help="Research SOTA + SGLang hot-path comparison")
     p_cmp.add_argument("--preset", choices=("smoke", "full"), default="smoke")
+    p_cmp.add_argument("--no-sglang", action="store_true", help="Skip the SGLang hot-path suite")
+    p_cmp.add_argument(
+        "--ops",
+        default="fa3-prefill,fa3-decode,mla,fp8",
+        help="SGLang ops when the hot-path suite runs",
+    )
     p_cmp.set_defaults(func=cmd_compare)
 
     p_all = sub.add_parser("all", parents=[common], help="probe + hopper correctness + comparison")
     p_all.add_argument("--preset", choices=("smoke", "full"), default="smoke")
+    p_all.add_argument("--no-sglang", action="store_true", help="Skip the SGLang hot-path suite")
+    p_all.add_argument("--ops", default="fa3-prefill,fa3-decode,mla,fp8")
     p_all.set_defaults(func=cmd_all)
     return parser
 

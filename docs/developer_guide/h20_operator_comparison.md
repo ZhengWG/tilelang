@@ -23,39 +23,83 @@
 
 第一轮只跑表里的三行。缺 FlashAttention / FlashMLA / Triton 时 harness 会跳过该列，不中断。
 
-## 1.1 和 SGLang 线上算子能不能对上
+## 1.1 SGLang 热路径对比
 
-**算子数学能对上，线上调用合同对不上。** 当前 `compare` 测的是 dense / 连续 KV 的研究 kernel，不是 SGLang serving 路径。
+入口：`python benchmark/h20/run_h20_eval.py sglang`。`compare` 默认也会跑这一套（`--no-sglang` 可关）。
 
-H20 上 SGLang 的默认栈（`--attention-backend` 不指定时）：
+不启 sglang server，直接调它在 H20 上 dispatch 的同一批库。缺库就跳过该列，不把 cuBLAS/SDPA 写成「对上了 SGLang」。
 
-| 场景 | SGLang 默认 | TileLang 仓库里有没有 | `compare` 现在比的是 | 匹配程度 |
+H20 默认栈（`--attention-backend` 不指定，CUDA 12.3+）：MHA/MLA → **FA3**；linear → **DeepGEMM**（`--fp8-gemm-backend auto`）；小 M decode 可走 `flashinfer_deepgemm` swapAB。MLA 可选 `flashmla`（`page_size=64`）/ `flashinfer` / `cutlass_mla`。
+
+| 场景 | SGLang 热路径 | TileLang | 基线 | 合同 |
 | --- | --- | --- | --- | --- |
-| MHA prefill/decode | **FA3**（CUDA 12.3+） | 有 dense FA，无 paged / CUDA Graph metadata | SDPA、可选 `flash_attn`（经常是 FA2） | 数学同构；缺 page、extend、decode 分路径 |
-| MLA | **FA3**；可选 `flashmla` / `flashinfer` / `cutlass_mla` | `examples/deepseek_mla` 是 dense decode | torch 参考、可选 FlashMLA | 数学同构；缺 page_size=64/128、paged KV、FP8 KV |
-| Dense fp16 GEMM | 几乎不走这条；linear 多是量化 GEMM | `T.gemm` dense | cuBLAS / Triton | 能比，但 **不是 SGLang 热路径** |
-| FP8 blockwise GEMM | **DeepGEMM**；`flashinfer_deepgemm`（M&lt;32 swapAB）；可选 `--fp8-gemm-backend tilelang` | `examples/gemm_fp8`、`examples/deepseek_deepgemm` | 不在 `compare` 里 | SGLang **已经接了 TileLang** 做这路；要对就比 DeepGEMM，不要比 cuBLAS |
-| MoE grouped GEMM | DeepGEMM / CUTLASS / Triton `fused_moe` | 无对等 serving kernel | 无 | 不匹配 |
-| DSA / NSA (V3.2) | `flashmla_sparse` / `fa3`；`tilelang` 是 **ROCm 默认** | `examples/deepseek_nsa`、`examples/deepseek_v32` | 无 | 数学有例子；CUDA 线上默认不是 TileLang |
-| GDN (Qwen3.5 / Next) | Triton；SM90 上 FlashInfer | `examples/gdn` | 无 | 数学有例子；serving 合同不同 |
-| RMSNorm / RoPE / sampling | sgl-kernel / Triton | 无 | 无 | 不匹配 |
+| MHA/GQA prefill | FA3 `flash_attn_varlen_func`（sgl-kernel，`ver=3`） | `compile_gqa`（等长 BSHD GQA） | sgl-kernel varlen，否则 `flash_attn_func` | **匹配计算**：等长 batch 的 varlen ≡ dense。缺 ragged / page |
+| MHA/GQA decode | FA3 `flash_attn_with_kvcache`（paged） | `compile_gqa_decode`（compact KV，`block_H=groups`） | sgl-kernel kvcache | **数学同构，合同弱一档**：无 page table。groups&lt;64 时 WGMMA 通常不着 |
+| MLA decode | FA3 默认；可选 FlashMLA / FlashInfer | `examples/deepseek_mla/example_mla_decode_paged.py` | FlashMLA、`BatchMLAPagedAttentionWrapper` | **匹配**：`page_size=64`，DeepSeek-V3 头维 512+64 |
+| FP8 linear | DeepGEMM 1d2d；M&lt;32 可 swapAB | `compile_fp8_blockwise`（decode 把 M pad 到 64） | `deep_gemm.fp8_gemm_nt`、flashinfer SM90、SGLang 自带 TileLang wrapper | **匹配量化合同**：1d2d block 128。pad 会写进结果 |
+| MoE / GDN / DSA / RMSNorm | DeepGEMM grouped、Triton、FlashInfer、sgl-kernel | 无对等 serving kernel | — | **不比**，写在 `unmatched` |
 
-SGLang 已经把 TileLang 当成一等后端的地方：
+SGLang 已经把 TileLang 当一等后端的地方：
 
-- `--fp8-gemm-backend tilelang`：blockwise FP8 GEMM，含 decode `swapAB`（M≤32）。公开数字：H20 上 1×4096×1024 相对 DeepGEMM 约 **1.42×**。
-- `--attention-backend dsa` 的 `tilelang` 子后端：主要是 AMD。
+- `--fp8-gemm-backend tilelang`：blockwise FP8，含 decode `swapAB`（M≤32）。公开数字：H20 上 1×4096×1024 相对 DeepGEMM 约 **1.42×**。本套件用同一 shape（`decode-m1-4k-1k`）复现。
+- `--attention-backend dsa` 的 `tilelang` 子后端：主要是 AMD，这里不跑。
 
-要对齐 SGLang，基线必须换成它真正 dispatch 的库，并且带上 **paged KV、page_size、CUDA Graph、block-scale、swapAB、varlen**。建议的第二套对比：
+```bash
+# 只跑热路径（推荐）
+python benchmark/h20/run_h20_eval.py sglang --preset smoke --out results/h20
+python benchmark/h20/run_h20_eval.py sglang --preset full --out results/h20
 
-| 要对的 SGLang 后端 | 怎么接 | 形状从哪来 |
-| --- | --- | --- |
-| FA3 | `sgl-kernel` / `flash_attn` Hopper API，或 `sglang` `FlashAttentionBackend` | Llama/Qwen：B、H、S、D、page_size |
-| FlashMLA | `flash_mla`，`page_size=64` | DeepSeek decode：s_q=1，kv paged |
-| FlashInfer MLA | `flashinfer.mla.BatchMLAPagedAttentionWrapper`（仓库 `examples/deepseek_mla/benchmark_mla.py` 已接） | 同上 |
-| DeepGEMM FP8 | `deep_gemm` 1d2d / swapAB | 模型 weight 的 (N,K) + decode M=1..64 |
-| SGLang 自带 TileLang FP8 | `python/sglang/srt/layers/tilelang_gemm_wrapper/` | 同一组 (M,N,K)，用来确认本仓库 kernel 是否落后于 SGLang 已调好的变体 |
+# 只跑其中一类
+python benchmark/h20/run_h20_eval.py sglang --ops fp8 --preset full --out results/h20
+python benchmark/h20/run_h20_eval.py sglang --ops fa3-prefill,mla --preset smoke --out results/h20
 
-没有装 `sglang` / `sgl-kernel` / `flashinfer` / `deep_gemm` 时，不要把 cuBLAS/SDPA 的数字说成「对上了 SGLang」。
+# 不启 GPU、只看形状和已装库
+python benchmark/h20/sglang_hotpath.py --dry-run --preset smoke
+```
+
+产物：`sglang_backends.json`、`sglang_hotpath.json`、`sglang_hotpath.md`、`sglang_*.cu.txt`。
+
+### 热路径形状
+
+**FA3 prefill（Llama / Qwen GQA）**
+
+| tag | B | Hq / Hkv | S | D |
+| --- | - | --- | - | - |
+| llama8b-prefill-1k | 2 | 32 / 8 | 1024 | 128 |
+| llama8b-prefill-4k | 2 | 32 / 8 | 4096 | 128 |
+| qwen7b-prefill-2k | 2 | 28 / 4 | 2048 | 128 |
+| llama70b-tp8-prefill-2k | 2 | 8 / 1 | 2048 | 128 |
+
+**FA3 decode（compact KV；SGLang 线上是 paged）**
+
+| tag | B | Hq / Hkv | Sk | D |
+| --- | - | --- | -- | - |
+| llama8b-decode-b16-2k | 16 | 32 / 8 | 2048 | 128 |
+| llama8b-decode-b64-4k | 64 | 32 / 8 | 4096 | 128 |
+| llama70b-tp8-decode-b32-4k | 32 | 8 / 1 | 4096 | 128 |
+
+**MLA paged（DeepSeek-V3，`page_size=64`）**
+
+| tag | B | H | kv | D / PE |
+| --- | - | - | -- | --- |
+| dsv3-mla-b16-2k | 16 | 128 | 2048 | 512+64 |
+| dsv3-mla-b32-4k | 32 | 128 | 4096 | 512+64 |
+| dsv3-mla-b64-4k | 64 | 128 | 4096 | 512+64 |
+
+**FP8 GEMM（block 128，decode 热路径是小 M）**
+
+| tag | M | N | K | 意图 |
+| --- | - | - | - | --- |
+| decode-m1-4k-1k | 1 | 4096 | 1024 | SGLang 公开 1.42× 那组 |
+| decode-m8-4k-4k | 8 | 4096 | 4096 | 小 batch |
+| decode-m16-7k-7k | 16 | 7168 | 7168 | DeepSeek-V3 hidden |
+| decode-m32-4k-14k | 32 | 4096 | 14336 | Llama-8B down，swapAB 边界 |
+| decode-m64-14k-4k | 64 | 14336 | 4096 | Llama-8B gate/up |
+| prefill-m1k-4k-4k | 1024 | 4096 | 4096 | prefill 方阵 |
+| prefill-m2k-7k-7k | 2048 | 7168 | 7168 | DeepSeek prefill |
+| prefill-m4k-4k-14k | 4096 | 4096 | 14336 | Llama-8B down prefill |
+
+可选依赖（有就比，没有就跳过）：`sgl-kernel`、`flash-attn`（Hopper FA3）、`flash-mla`、`flashinfer-python`、`deep_gemm`、完整 `sglang`（用来比它自带的 TileLang wrapper）。
 
 ## 2. 公平性规则
 
@@ -102,7 +146,7 @@ SGLang 已经把 TileLang 当成一等后端的地方：
 
 ## 4. 怎么跑
 
-机器：H20（或任意 SM90）。CUDA 12.4+，PyTorch CUDA 12.x。可选：`triton`、`flash-attn`、`flash-mla`。
+机器：H20（或任意 SM90）。CUDA 12.4+，PyTorch CUDA 12.x。可选：`triton`、`flash-attn` / `sgl-kernel`（FA3）、`flash-mla`、`flashinfer-python`、`deep_gemm`。
 
 ```bash
 export TILELANG_DEFAULT_TARGET='{"kind":"cuda","arch":"sm_90"}'
@@ -111,10 +155,13 @@ export CUDA_VISIBLE_DEVICES=0
 # 0. 确认是 SM90，并测 cuBLAS 峰值
 python benchmark/h20/run_h20_eval.py probe --out results/h20
 
-# 1. 性能对比（推荐入口）
+# 1. SGLang 热路径（FA3 / FlashMLA / FlashInfer / DeepGEMM）
+python benchmark/h20/run_h20_eval.py sglang --preset smoke --out results/h20
+
+# 2. 研究 kernel + 热路径
 python benchmark/h20/run_h20_eval.py compare --preset smoke --out results/h20
 
-# 2. 完整矩阵（4k/8k，编译和显存都更重）
+# 3. 完整矩阵（4k/8k，编译和显存都更重）
 python benchmark/h20/run_h20_eval.py compare --preset full --out results/h20
 ```
 
@@ -124,6 +171,7 @@ python benchmark/h20/run_h20_eval.py compare --preset full --out results/h20
 python benchmark/h20/run_h20_eval.py gemm --preset full --out results/h20
 python benchmark/h20/run_h20_eval.py attention --preset full --out results/h20
 python benchmark/h20/run_h20_eval.py mla --preset full --out results/h20
+python benchmark/h20/run_h20_eval.py sglang --ops fp8 --preset full --out results/h20
 ```
 
 产物：
@@ -131,7 +179,9 @@ python benchmark/h20/run_h20_eval.py mla --preset full --out results/h20
 | 文件 | 内容 |
 | --- | --- |
 | `probe.json` | 设备名、SM 数、cuBLAS 8192³ 实测 |
-| `gemm.json` / `attention.json` / `mla.json` | 延迟、TFLOP/s、vs 基线 |
+| `gemm.json` / `attention.json` / `mla.json` | 研究 kernel：延迟、TFLOP/s、vs 基线 |
+| `sglang_hotpath.json` / `sglang_hotpath.md` | 热路径：vs FA3 / FlashMLA / FlashInfer / DeepGEMM |
+| `sglang_backends.json` | 本机装了哪些 SGLang 依赖库 |
 | `*.cu.txt` | 用来确认 WGMMA/TMA |
 | `comparison.md` / `report.md` | 汇总表 |
 
@@ -163,6 +213,11 @@ python benchmark/matmul/benchmark_matmul.py
 | FA prefill vs 最好的 {FA3, FA2, SDPA} | ≥ 0.80 | dump 是否 TMA+WGMMA；WS 是否打开 |
 | MLA decode vs FlashMLA | ≥ 0.85 | 带宽是否打满；`FullCol` 是否生效 |
 | MLA decode vs torch softmax | ≫ 1 | 否则实现错了 |
+| FA3 prefill vs sgl-kernel varlen | ≥ 0.80 | dump 是否 TMA+WGMMA |
+| FA3 decode vs sgl-kernel kvcache | 记录即可 | compact vs paged，groups&lt;64 往往没有 WGMMA |
+| paged MLA vs FlashMLA / FlashInfer | ≥ 0.85 | `page_size` 必须是 64 |
+| FP8 decode M=1 4k×1k vs DeepGEMM | 对标公开 1.42× | TileLang pad 到 64；SGLang wrapper 有 swapAB |
+| FP8 prefill 4k vs DeepGEMM | ≥ 0.85 | 查 1d2d scale 和 WGMMA |
 
 H20 上 decode / 瘦 GEMM 接近基线、大方阵略落后，比大方阵赢、decode 输更合理：ridge 在 37 FLOP/byte。
 
