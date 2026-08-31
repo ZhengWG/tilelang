@@ -79,6 +79,7 @@ compiler_internals/tensor_checks
 
 developer_guide/cpp_style
 developer_guide/architecture_h20_eval
+developer_guide/h20_operator_comparison
 :::
 
 :::{toctree}

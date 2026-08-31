@@ -3,7 +3,8 @@
 This document explains how TileLang is implemented, how that implementation
 maps onto Hopper, how it compares with other SOTA operator stacks, and how to
 run a complete H20 evaluation. The executable harness lives in
-`benchmark/h20/`.
+`benchmark/h20/`. For the operator-vs-SOTA runbook (shapes, baselines, gates)
+see [h20_operator_comparison.md](h20_operator_comparison.md).
 
 ## 1. What This Repository Is
 

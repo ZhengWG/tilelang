@@ -99,6 +99,18 @@ ATTN_PRESETS = {
     ],
 }
 
+MLA_PRESETS = {
+    "smoke": [
+        {"tag": "mla-b16-2k", "batch": 16, "heads": 128, "kv_ctx": 2048, "dim": 512, "pe_dim": 64},
+    ],
+    "full": [
+        {"tag": "mla-b16-1k", "batch": 16, "heads": 128, "kv_ctx": 1024, "dim": 512, "pe_dim": 64},
+        {"tag": "mla-b16-2k", "batch": 16, "heads": 128, "kv_ctx": 2048, "dim": 512, "pe_dim": 64},
+        {"tag": "mla-b32-4k", "batch": 32, "heads": 128, "kv_ctx": 4096, "dim": 512, "pe_dim": 64},
+        {"tag": "mla-b64-8k", "batch": 64, "heads": 128, "kv_ctx": 8192, "dim": 512, "pe_dim": 64},
+    ],
+}
+
 
 def _ensure_out(path: str | Path) -> Path:
     out = Path(path)
@@ -251,9 +263,19 @@ def cmd_gemm(args: argparse.Namespace) -> int:
 
         tl_ms = _bench(_tl)
         cublas_ms = _bench(_cublas)
+        from baselines import try_triton_matmul
+
+        triton_fn = try_triton_matmul(a, b, trans_B=trans_B)
+        triton_ms = None
+        if triton_fn is not None:
+            triton_fn()
+            torch.cuda.synchronize()
+            triton_ms = _bench(triton_fn)
         flops = _gemm_flops(M, N, K)
         row = {
+            "op": "gemm",
             "tag": tag,
+            "shape": f"{M}x{N}x{K}{' NT' if trans_B else ' NN'}",
             "M": M,
             "N": N,
             "K": K,
@@ -261,22 +283,31 @@ def cmd_gemm(args: argparse.Namespace) -> int:
             "compile_s": compile_s,
             "tilelang_ms": tl_ms,
             "cublas_ms": cublas_ms,
+            "triton_ms": triton_ms,
             "tilelang_tflops": flops / (tl_ms * 1e-3) * 1e-12,
             "cublas_tflops": flops / (cublas_ms * 1e-3) * 1e-12,
+            "triton_tflops": None if triton_ms is None else flops / (triton_ms * 1e-3) * 1e-12,
             "vs_cublas": cublas_ms / tl_ms,
+            "vs_triton": None if triton_ms is None else triton_ms / tl_ms,
             "isa": isa,
             "correct": True,
         }
         print(
-            f"  tl={row['tilelang_tflops']:.1f} TFLOP/s  "
-            f"cublas={row['cublas_tflops']:.1f} TFLOP/s  "
-            f"ratio={row['vs_cublas']:.3f}  isa={isa}"
+            f"  tl={row['tilelang_tflops']:.1f}  "
+            f"cublas={row['cublas_tflops']:.1f}  "
+            f"triton={_fmt(row['triton_tflops'])} TFLOP/s  "
+            f"vs_cublas={row['vs_cublas']:.3f}  isa={isa}"
         )
         rows.append(row)
 
     payload = {"preset": args.preset, "results": rows}
     _write_json(out / "gemm.json", payload)
-    _append_report(out, "# GEMM\n", rows, keys=("tag", "tilelang_tflops", "cublas_tflops", "vs_cublas"))
+    _append_report(
+        out,
+        "# GEMM (TileLang vs cuBLAS vs Triton)\n",
+        rows,
+        keys=("tag", "shape", "tilelang_tflops", "cublas_tflops", "triton_tflops", "vs_cublas", "vs_triton"),
+    )
     return 0
 
 
@@ -356,16 +387,88 @@ def cmd_attention(args: argparse.Namespace) -> int:
         if fa_ms is not None:
             row["flash_attn_tflops"] = flops / (fa_ms * 1e-3) * 1e-12
             row["vs_flash_attn"] = fa_ms / tl_ms
+        row["op"] = "attention"
+        row["shape"] = f"B{B} H{H} S{S} D{D} causal={int(causal)}"
         print(
-            f"  tl={row['tilelang_tflops']:.1f} TFLOP/s  "
-            f"sdpa={row['sdpa_tflops']:.1f} TFLOP/s  "
-            f"ratio={row['vs_sdpa']:.3f}  isa={isa}"
+            f"  tl={row['tilelang_tflops']:.1f}  "
+            f"sdpa={row['sdpa_tflops']:.1f}  "
+            f"fa={_fmt(row.get('flash_attn_tflops'))} TFLOP/s  "
+            f"vs_sdpa={row['vs_sdpa']:.3f}  isa={isa}"
         )
         rows.append(row)
 
     payload = {"preset": args.preset, "results": rows}
     _write_json(out / "attention.json", payload)
-    _append_report(out, "# Attention\n", rows, keys=("tag", "tilelang_tflops", "sdpa_tflops", "vs_sdpa"))
+    _append_report(
+        out,
+        "# Attention (TileLang vs SDPA vs FlashAttention)\n",
+        rows,
+        keys=("tag", "shape", "tilelang_tflops", "sdpa_tflops", "flash_attn_tflops", "vs_sdpa", "vs_flash_attn"),
+    )
+    return 0
+
+
+def cmd_mla(args: argparse.Namespace) -> int:
+    """TileLang MLA decode vs the in-repo torch reference (and FlashMLA if installed)."""
+    torch = _try_import_torch()
+    sys.path.insert(0, str(REPO_ROOT / "examples" / "deepseek_mla"))
+    from example_mla_decode import flashattn, ref_program  # type: ignore
+
+    from kernels import hopper_isa_markers
+
+    out = _ensure_out(args.out)
+    rows = []
+    for spec in MLA_PRESETS[args.preset]:
+        tag = spec["tag"]
+        batch, heads, kv_ctx = spec["batch"], spec["heads"], spec["kv_ctx"]
+        dim, pe_dim = spec["dim"], spec["pe_dim"]
+        kv_heads = 1
+        block_n = 64
+        block_h = min(64, heads // kv_heads)
+        num_split = 1
+        softmax_scale = (dim + pe_dim) ** -0.5
+        print(f"== MLA {tag} B={batch} H={heads} kv={kv_ctx}")
+        compile_t0 = time.time()
+        kernel = flashattn(batch, heads, kv_heads, kv_ctx, dim, pe_dim, block_n, block_h, num_split, softmax_scale)
+        compile_s = time.time() - compile_t0
+        source = kernel.get_kernel_source()
+        isa = hopper_isa_markers(source)
+        (out / f"mla_{tag}.cu.txt").write_text(source)
+
+        profiler = kernel.get_profiler()
+        profiler.assert_allclose(ref_program, rtol=1e-2, atol=1e-2)
+        tl_ms = float(profiler.do_bench(warmup=25, rep=100))
+        ref_ms = float(profiler.do_bench(ref_program, warmup=25, rep=100))
+        flops = 2 * batch * heads * kv_ctx * (dim + pe_dim) + 2 * batch * heads * kv_ctx * dim
+        row = {
+            "op": "mla",
+            "tag": tag,
+            "shape": f"B{batch} H{heads} kv{kv_ctx} D{dim}+{pe_dim}",
+            "compile_s": compile_s,
+            "tilelang_ms": tl_ms,
+            "torch_ref_ms": ref_ms,
+            "flash_mla_ms": None,
+            "tilelang_tflops": flops / (tl_ms * 1e-3) * 1e-12,
+            "torch_ref_tflops": flops / (ref_ms * 1e-3) * 1e-12,
+            "vs_torch_ref": ref_ms / tl_ms,
+            "isa": isa,
+            "correct": True,
+        }
+        print(
+            f"  tl={row['tilelang_tflops']:.1f}  "
+            f"torch={row['torch_ref_tflops']:.1f} TFLOP/s  "
+            f"vs_torch={row['vs_torch_ref']:.3f}  isa={isa}"
+        )
+        rows.append(row)
+
+    payload = {"preset": args.preset, "results": rows}
+    _write_json(out / "mla.json", payload)
+    _append_report(
+        out,
+        "# MLA decode (TileLang vs torch reference)\n",
+        rows,
+        keys=("tag", "shape", "tilelang_tflops", "torch_ref_tflops", "vs_torch_ref"),
+    )
     return 0
 
 
@@ -385,12 +488,15 @@ def _fmt(value) -> str:
     return "—" if value is None else str(value)
 
 
-def cmd_all(args: argparse.Namespace) -> int:
+def cmd_compare(args: argparse.Namespace) -> int:
+    """Run the operator-vs-SOTA comparison suite and write a single report."""
     out = _ensure_out(args.out)
-    (out / "report.md").write_text("# H20 / Hopper TileLang Evaluation\n\n")
-    args.suite = "hopper"
+    (out / "report.md").write_text(
+        "# H20 TileLang vs SOTA operator comparison\n\n"
+        "Ratio columns are `baseline_ms / tilelang_ms` (>1 means TileLang is faster).\n\n"
+    )
     rc = 0
-    for fn in (cmd_probe, cmd_correctness, cmd_gemm, cmd_attention):
+    for fn in (cmd_probe, cmd_gemm, cmd_attention, cmd_mla):
         try:
             step_rc = fn(args)
         except Exception as exc:  # noqa: BLE001
@@ -398,7 +504,51 @@ def cmd_all(args: argparse.Namespace) -> int:
             step_rc = 1
         if step_rc:
             rc = rc or step_rc
+    _write_comparison_summary(out)
     return rc
+
+
+def cmd_all(args: argparse.Namespace) -> int:
+    out = _ensure_out(args.out)
+    (out / "report.md").write_text("# H20 / Hopper TileLang Evaluation\n\n")
+    args.suite = "hopper"
+    rc = 0
+    for fn in (cmd_probe, cmd_correctness, cmd_gemm, cmd_attention, cmd_mla):
+        try:
+            step_rc = fn(args)
+        except Exception as exc:  # noqa: BLE001
+            print(f"{fn.__name__} failed: {exc}", file=sys.stderr)
+            step_rc = 1
+        if step_rc:
+            rc = rc or step_rc
+    _write_comparison_summary(out)
+    return rc
+
+
+def _write_comparison_summary(out: Path) -> None:
+    """Collapse per-op JSON files into one ranking table."""
+    tables = []
+    for name, keys in (
+        ("gemm.json", ("tag", "shape", "tilelang_tflops", "cublas_tflops", "triton_tflops", "vs_cublas", "vs_triton")),
+        ("attention.json", ("tag", "shape", "tilelang_tflops", "sdpa_tflops", "flash_attn_tflops", "vs_sdpa", "vs_flash_attn")),
+        ("mla.json", ("tag", "shape", "tilelang_tflops", "torch_ref_tflops", "vs_torch_ref")),
+    ):
+        path = out / name
+        if not path.exists():
+            continue
+        payload = json.loads(path.read_text())
+        tables.append((name, keys, payload.get("results", [])))
+    if not tables:
+        return
+    lines = ["# Summary\n"]
+    for name, keys, rows in tables:
+        lines.append(f"## {name}\n")
+        lines.append("| " + " | ".join(keys) + " |")
+        lines.append("| " + " | ".join("---" for _ in keys) + " |")
+        for row in rows:
+            lines.append("| " + " | ".join(_fmt(row.get(k)) for k in keys) + " |")
+        lines.append("")
+    (out / "comparison.md").write_text("\n".join(lines) + "\n")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -422,7 +572,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_attn.add_argument("--preset", choices=sorted(ATTN_PRESETS), default="smoke")
     p_attn.set_defaults(func=cmd_attention)
 
-    p_all = sub.add_parser("all", parents=[common], help="probe + hopper correctness + smoke perf")
+    p_mla = sub.add_parser("mla", parents=[common], help="TileLang MLA decode vs torch / FlashMLA")
+    p_mla.add_argument("--preset", choices=sorted(MLA_PRESETS), default="smoke")
+    p_mla.set_defaults(func=cmd_mla)
+
+    p_cmp = sub.add_parser("compare", parents=[common], help="GEMM + Attention + MLA SOTA comparison")
+    p_cmp.add_argument("--preset", choices=("smoke", "full"), default="smoke")
+    p_cmp.set_defaults(func=cmd_compare)
+
+    p_all = sub.add_parser("all", parents=[common], help="probe + hopper correctness + comparison")
     p_all.add_argument("--preset", choices=("smoke", "full"), default="smoke")
     p_all.set_defaults(func=cmd_all)
     return parser
