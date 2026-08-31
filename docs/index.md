@@ -78,6 +78,7 @@ compiler_internals/tensor_checks
 :caption: DEVELOPER GUIDE
 
 developer_guide/cpp_style
+developer_guide/architecture_h20_eval
 :::
 
 :::{toctree}
