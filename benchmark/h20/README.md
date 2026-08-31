@@ -21,5 +21,10 @@ python benchmark/h20/run_h20_eval.py compare --preset full --out results/h20
 Optional baselines (`triton`, `flash-attn`, `flash-mla`) are used when importable
 and skipped otherwise.
 
+These are dense research kernels. They do **not** match SGLang's serving
+dispatch (FA3, paged FlashMLA/FlashInfer, DeepGEMM FP8, CUDA graphs). See
+the SGLang section in the comparison plan before treating numbers as
+"vs SGLang".
+
 `--preset full` includes 4k/8k GEMM and long MLA decode; compile and HBM cost
 are high. Use it on a real H20, not as CI smoke.

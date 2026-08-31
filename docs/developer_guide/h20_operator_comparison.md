@@ -23,6 +23,40 @@
 
 第一轮只跑表里的三行。缺 FlashAttention / FlashMLA / Triton 时 harness 会跳过该列，不中断。
 
+## 1.1 和 SGLang 线上算子能不能对上
+
+**算子数学能对上，线上调用合同对不上。** 当前 `compare` 测的是 dense / 连续 KV 的研究 kernel，不是 SGLang serving 路径。
+
+H20 上 SGLang 的默认栈（`--attention-backend` 不指定时）：
+
+| 场景 | SGLang 默认 | TileLang 仓库里有没有 | `compare` 现在比的是 | 匹配程度 |
+| --- | --- | --- | --- | --- |
+| MHA prefill/decode | **FA3**（CUDA 12.3+） | 有 dense FA，无 paged / CUDA Graph metadata | SDPA、可选 `flash_attn`（经常是 FA2） | 数学同构；缺 page、extend、decode 分路径 |
+| MLA | **FA3**；可选 `flashmla` / `flashinfer` / `cutlass_mla` | `examples/deepseek_mla` 是 dense decode | torch 参考、可选 FlashMLA | 数学同构；缺 page_size=64/128、paged KV、FP8 KV |
+| Dense fp16 GEMM | 几乎不走这条；linear 多是量化 GEMM | `T.gemm` dense | cuBLAS / Triton | 能比，但 **不是 SGLang 热路径** |
+| FP8 blockwise GEMM | **DeepGEMM**；`flashinfer_deepgemm`（M&lt;32 swapAB）；可选 `--fp8-gemm-backend tilelang` | `examples/gemm_fp8`、`examples/deepseek_deepgemm` | 不在 `compare` 里 | SGLang **已经接了 TileLang** 做这路；要对就比 DeepGEMM，不要比 cuBLAS |
+| MoE grouped GEMM | DeepGEMM / CUTLASS / Triton `fused_moe` | 无对等 serving kernel | 无 | 不匹配 |
+| DSA / NSA (V3.2) | `flashmla_sparse` / `fa3`；`tilelang` 是 **ROCm 默认** | `examples/deepseek_nsa`、`examples/deepseek_v32` | 无 | 数学有例子；CUDA 线上默认不是 TileLang |
+| GDN (Qwen3.5 / Next) | Triton；SM90 上 FlashInfer | `examples/gdn` | 无 | 数学有例子；serving 合同不同 |
+| RMSNorm / RoPE / sampling | sgl-kernel / Triton | 无 | 无 | 不匹配 |
+
+SGLang 已经把 TileLang 当成一等后端的地方：
+
+- `--fp8-gemm-backend tilelang`：blockwise FP8 GEMM，含 decode `swapAB`（M≤32）。公开数字：H20 上 1×4096×1024 相对 DeepGEMM 约 **1.42×**。
+- `--attention-backend dsa` 的 `tilelang` 子后端：主要是 AMD。
+
+要对齐 SGLang，基线必须换成它真正 dispatch 的库，并且带上 **paged KV、page_size、CUDA Graph、block-scale、swapAB、varlen**。建议的第二套对比：
+
+| 要对的 SGLang 后端 | 怎么接 | 形状从哪来 |
+| --- | --- | --- |
+| FA3 | `sgl-kernel` / `flash_attn` Hopper API，或 `sglang` `FlashAttentionBackend` | Llama/Qwen：B、H、S、D、page_size |
+| FlashMLA | `flash_mla`，`page_size=64` | DeepSeek decode：s_q=1，kv paged |
+| FlashInfer MLA | `flashinfer.mla.BatchMLAPagedAttentionWrapper`（仓库 `examples/deepseek_mla/benchmark_mla.py` 已接） | 同上 |
+| DeepGEMM FP8 | `deep_gemm` 1d2d / swapAB | 模型 weight 的 (N,K) + decode M=1..64 |
+| SGLang 自带 TileLang FP8 | `python/sglang/srt/layers/tilelang_gemm_wrapper/` | 同一组 (M,N,K)，用来确认本仓库 kernel 是否落后于 SGLang 已调好的变体 |
+
+没有装 `sglang` / `sgl-kernel` / `flashinfer` / `deep_gemm` 时，不要把 cuBLAS/SDPA 的数字说成「对上了 SGLang」。
+
 ## 2. 公平性规则
 
 1. **同一张卡、同一进程、同一 dtype、同一 layout。** GEMM 同时报 NN 和 NT（NT 更接近 WGMMA / cuBLAS 常用路径）。

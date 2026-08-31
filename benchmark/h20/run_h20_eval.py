@@ -540,7 +540,16 @@ def _write_comparison_summary(out: Path) -> None:
         tables.append((name, keys, payload.get("results", [])))
     if not tables:
         return
-    lines = ["# Summary\n"]
+    lines = [
+        "# Summary",
+        "",
+        "This report is **not** an SGLang serving-stack match. Default SGLang CUDA",
+        "attention is FlashAttention-3 / FlashMLA / FlashInfer (paged KV); default",
+        "FP8 GEMM is DeepGEMM. The tables below compare dense GEMM vs cuBLAS/Triton",
+        "and compact-KV attention vs SDPA / optional `flash_attn`. See",
+        "`docs/developer_guide/h20_operator_comparison.md` section 1.1.",
+        "",
+    ]
     for name, keys, rows in tables:
         lines.append(f"## {name}\n")
         lines.append("| " + " | ".join(keys) + " |")
